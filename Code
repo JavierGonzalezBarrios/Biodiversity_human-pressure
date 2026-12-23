@@ -1,0 +1,886 @@
+# =============================================================================
+# Model 1. Fish turnover: Beta GLMM (logit link)
+# Input:  data/full_table_v3.csv
+# Output: outputs/models, outputs/figures, outputs/tables
+# =============================================================================
+
+library(tidyverse)
+library(brms)
+library(tidybayes)
+
+dir.create("outputs/models",  showWarnings = FALSE, recursive = TRUE)
+dir.create("outputs/figures", showWarnings = FALSE, recursive = TRUE)
+dir.create("outputs/tables",  showWarnings = FALSE, recursive = TRUE)
+
+# 1. Data ---------------------------------------------------------------------
+# Reference levels: open to fishing (O), mid-shelf (M)
+model_data <- read.csv("data/full_table_v3.csv") %>%
+  mutate(open_close = relevel(factor(open_close), ref = "O"),
+         SHELF      = relevel(factor(SHELF),      ref = "M"))
+
+# 2. Priors -------------------------------------------------------------------
+# Weakly informative, scaled to the observed response on the logit scale
+calibrate_priors <- function(data, response, n_terms = 10) {
+  y        <- data[[response]]
+  d        <- data %>% mutate(y_link = qlogis(y))
+  group_sd <- function(group) sd(tapply(d$y_link, d[[group]], mean))
+  hn       <- sqrt(2 / pi)                              # mean of a half-Normal(0, 1)
+  phi      <- mean(y) * (1 - mean(y)) / var(y) - 1      # moment estimate
+
+  c(prior_string(sprintf("normal(%.2f, %.2f)", mean(d$y_link), 1.5 * sd(d$y_link)), class = "Intercept"),
+    prior_string(sprintf("normal(0, %.2f)", sd(d$y_link) / sqrt(n_terms)), class = "b"),
+    prior_string(sprintf("normal(0, %.2f)", group_sd("REEF_NAME") / hn), class = "sd", group = "REEF_NAME"),
+    prior_string(sprintf("normal(0, %.2f)", group_sd("cREPORT_YEAR") / hn), class = "sd", group = "cREPORT_YEAR"),
+    prior_string(sprintf("gamma(4, %.3f)", 4 / phi), class = "phi"))
+}
+
+priors_turnover <- calibrate_priors(model_data, "succ.beta.bray")
+priors_turnover
+
+# 3. Model --------------------------------------------------------------------
+form_turnover <- bf(
+  succ.beta.bray ~
+    gravity_log_scale * Species_number_scale +
+    gravity_log_scale * open_close +
+    SHELF + REEF_LAT_scale + hcc_cover_mean_scale + c.succ.beta.bray_scale +
+    (1 | REEF_NAME) + (1 | cREPORT_YEAR),
+  family = Beta()
+)
+
+fit_turnover <- brm(
+  formula    = form_turnover,
+  data       = model_data,
+  prior      = priors_turnover,
+  iter       = 4000, warmup = 1000, chains = 4, cores = 4,
+  control    = list(adapt_delta = 0.98, max_treedepth = 14),
+  save_pars  = save_pars(all = TRUE),
+  seed       = 123,
+  file       = "outputs/models/turnover",
+  file_refit = "on_change"
+)
+
+# 4. Convergence and posterior predictive check -------------------------------
+summary(fit_turnover)
+cat("Maximum Rhat:", round(max(rhat(fit_turnover), na.rm = TRUE), 3), "\n")
+cat("Divergent transitions:", sum(subset(nuts_params(fit_turnover), Parameter == "divergent__")$Value), "\n")
+performance::check_collinearity(fit_turnover)
+
+p_check_turnover <- pp_check(fit_turnover, ndraws = 100) +
+  labs(x = "Fish turnover (Bray-Curtis)") +
+  theme_classic(base_size = 12)
+ggsave("outputs/figures/check_turnover.png", p_check_turnover, width = 7, height = 5, dpi = 300)
+
+# 5. Influential observations (PSIS-LOO) --------------------------------------
+loo_turnover <- loo(fit_turnover, moment_match = TRUE)
+print(loo_turnover)
+
+flagged_turnover <- which(loo_turnover$diagnostics$pareto_k > 0.7)
+
+if (length(flagged_turnover) > 0) {
+  print(model_data[flagged_turnover, c("REEF_NAME", "cREPORT_YEAR", "succ.beta.bray")])
+
+  fit_turnover_sens <- brm(
+    formula    = form_turnover,
+    data       = model_data[-flagged_turnover, ],
+    prior      = priors_turnover,
+    iter       = 4000, warmup = 1000, chains = 4, cores = 4,
+    control    = list(adapt_delta = 0.98, max_treedepth = 14),
+    seed       = 123,
+    file       = "outputs/models/turnover_sensitivity",
+    file_refit = "on_change"
+  )
+  print(fixef(fit_turnover))
+  print(fixef(fit_turnover_sens))
+}
+
+# 6. Effect sizes (logit scale) -----------------------------------------------
+term_labels <- c(
+  gravity_log_scale                        = "Human gravity",
+  Species_number_scale                     = "Species richness",
+  open_closeC                              = "Marine reserves",
+  SHELFI                                   = "Inner reef",
+  SHELFO                                   = "Outer reef",
+  REEF_LAT_scale                           = "Latitude",
+  hcc_cover_mean_scale                     = "Coral cover",
+  c.succ.beta.bray_scale                   = "Coral turnover",
+  `gravity_log_scale:Species_number_scale` = "Human gravity \u00d7 Species richness",
+  `gravity_log_scale:open_closeC`          = "Human gravity \u00d7 Marine reserves"
+)
+
+effects_turnover <- fit_turnover %>%
+  gather_draws(`b_.*`, regex = TRUE) %>%
+  ungroup() %>%
+  filter(.variable != "b_Intercept") %>%
+  mutate(term = unname(term_labels[str_remove(.variable, "^b_")])) %>%
+  group_by(term) %>%
+  summarise(median     = median(.value),
+            lower_50   = quantile(.value, 0.25),
+            upper_50   = quantile(.value, 0.75),
+            lower_95   = quantile(.value, 0.025),
+            upper_95   = quantile(.value, 0.975),
+            p_positive = mean(.value > 0)) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3))) %>%
+  arrange(desc(abs(median)))
+
+print(effects_turnover, n = Inf)
+write_csv(effects_turnover, "outputs/tables/effect_sizes_turnover.csv")
+
+# =============================================================================
+# Model 1. Fish turnover: Beta GLMM (logit link)
+# Input:  data/full_table_v3.csv
+# Output: outputs/models, outputs/figures, outputs/tables
+# =============================================================================
+
+library(tidyverse)
+library(brms)
+library(tidybayes)
+
+dir.create("outputs/models",  showWarnings = FALSE, recursive = TRUE)
+dir.create("outputs/figures", showWarnings = FALSE, recursive = TRUE)
+dir.create("outputs/tables",  showWarnings = FALSE, recursive = TRUE)
+
+# 1. Data ---------------------------------------------------------------------
+# Reference levels: open to fishing (O), mid-shelf (M)
+model_data <- read.csv("data/full_table_v3.csv") %>%
+  mutate(open_close = relevel(factor(open_close), ref = "O"),
+         SHELF      = relevel(factor(SHELF),      ref = "M"))
+
+# 2. Priors -------------------------------------------------------------------
+# Weakly informative, scaled to the observed response on the logit scale
+calibrate_priors <- function(data, response, n_terms = 10) {
+  y        <- data[[response]]
+  d        <- data %>% mutate(y_link = qlogis(y))
+  group_sd <- function(group) sd(tapply(d$y_link, d[[group]], mean))
+  hn       <- sqrt(2 / pi)                              # mean of a half-Normal(0, 1)
+  phi      <- mean(y) * (1 - mean(y)) / var(y) - 1      # moment estimate
+
+  c(prior_string(sprintf("normal(%.2f, %.2f)", mean(d$y_link), 1.5 * sd(d$y_link)), class = "Intercept"),
+    prior_string(sprintf("normal(0, %.2f)", sd(d$y_link) / sqrt(n_terms)), class = "b"),
+    prior_string(sprintf("normal(0, %.2f)", group_sd("REEF_NAME") / hn), class = "sd", group = "REEF_NAME"),
+    prior_string(sprintf("normal(0, %.2f)", group_sd("cREPORT_YEAR") / hn), class = "sd", group = "cREPORT_YEAR"),
+    prior_string(sprintf("gamma(4, %.3f)", 4 / phi), class = "phi"))
+}
+
+priors_turnover <- calibrate_priors(model_data, "succ.beta.bray")
+priors_turnover
+
+# 3. Model --------------------------------------------------------------------
+form_turnover <- bf(
+  succ.beta.bray ~
+    gravity_log_scale * Species_number_scale +
+    gravity_log_scale * open_close +
+    SHELF + REEF_LAT_scale + hcc_cover_mean_scale + c.succ.beta.bray_scale +
+    (1 | REEF_NAME) + (1 | cREPORT_YEAR),
+  family = Beta()
+)
+
+fit_turnover <- brm(
+  formula    = form_turnover,
+  data       = model_data,
+  prior      = priors_turnover,
+  iter       = 4000, warmup = 1000, chains = 4, cores = 4,
+  control    = list(adapt_delta = 0.98, max_treedepth = 14),
+  save_pars  = save_pars(all = TRUE),
+  seed       = 123,
+  file       = "outputs/models/turnover",
+  file_refit = "on_change"
+)
+
+# 4. Convergence and posterior predictive check -------------------------------
+summary(fit_turnover)
+cat("Maximum Rhat:", round(max(rhat(fit_turnover), na.rm = TRUE), 3), "\n")
+cat("Divergent transitions:", sum(subset(nuts_params(fit_turnover), Parameter == "divergent__")$Value), "\n")
+performance::check_collinearity(fit_turnover)
+
+p_check_turnover <- pp_check(fit_turnover, ndraws = 100) +
+  labs(x = "Fish turnover (Bray-Curtis)") +
+  theme_classic(base_size = 12)
+ggsave("outputs/figures/check_turnover.png", p_check_turnover, width = 7, height = 5, dpi = 300)
+
+# 5. Influential observations (PSIS-LOO) --------------------------------------
+loo_turnover <- loo(fit_turnover, moment_match = TRUE)
+print(loo_turnover)
+
+flagged_turnover <- which(loo_turnover$diagnostics$pareto_k > 0.7)
+
+if (length(flagged_turnover) > 0) {
+  print(model_data[flagged_turnover, c("REEF_NAME", "cREPORT_YEAR", "succ.beta.bray")])
+
+  fit_turnover_sens <- brm(
+    formula    = form_turnover,
+    data       = model_data[-flagged_turnover, ],
+    prior      = priors_turnover,
+    iter       = 4000, warmup = 1000, chains = 4, cores = 4,
+    control    = list(adapt_delta = 0.98, max_treedepth = 14),
+    seed       = 123,
+    file       = "outputs/models/turnover_sensitivity",
+    file_refit = "on_change"
+  )
+  print(fixef(fit_turnover))
+  print(fixef(fit_turnover_sens))
+}
+
+# 6. Effect sizes (logit scale) -----------------------------------------------
+term_labels <- c(
+  gravity_log_scale                        = "Human gravity",
+  Species_number_scale                     = "Species richness",
+  open_closeC                              = "Marine reserves",
+  SHELFI                                   = "Inner reef",
+  SHELFO                                   = "Outer reef",
+  REEF_LAT_scale                           = "Latitude",
+  hcc_cover_mean_scale                     = "Coral cover",
+  c.succ.beta.bray_scale                   = "Coral turnover",
+  `gravity_log_scale:Species_number_scale` = "Human gravity \u00d7 Species richness",
+  `gravity_log_scale:open_closeC`          = "Human gravity \u00d7 Marine reserves"
+)
+
+effects_turnover <- fit_turnover %>%
+  gather_draws(`b_.*`, regex = TRUE) %>%
+  ungroup() %>%
+  filter(.variable != "b_Intercept") %>%
+  mutate(term = unname(term_labels[str_remove(.variable, "^b_")])) %>%
+  group_by(term) %>%
+  summarise(median     = median(.value),
+            lower_50   = quantile(.value, 0.25),
+            upper_50   = quantile(.value, 0.75),
+            lower_95   = quantile(.value, 0.025),
+            upper_95   = quantile(.value, 0.975),
+            p_positive = mean(.value > 0)) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3))) %>%
+  arrange(desc(abs(median)))
+
+print(effects_turnover, n = Inf)
+write_csv(effects_turnover, "outputs/tables/effect_sizes_turnover.csv")
+
+# =============================================================================
+# Model 3. Fish productivity: lognormal GLMM
+# Input:  data/full_table_v3.csv
+# Output: outputs/models, outputs/figures, outputs/tables
+# Run 01_turnover.R and 02_biomass.R first: the composite figures (section 7)
+# use the three fitted models.
+# =============================================================================
+
+library(tidyverse)
+library(brms)
+library(tidybayes)
+library(patchwork)
+library(viridis)
+
+dir.create("outputs/models",  showWarnings = FALSE, recursive = TRUE)
+dir.create("outputs/figures", showWarnings = FALSE, recursive = TRUE)
+dir.create("outputs/tables",  showWarnings = FALSE, recursive = TRUE)
+
+# 1. Data ---------------------------------------------------------------------
+# Reference levels: open to fishing (O), mid-shelf (M)
+model_data <- read.csv("data/full_table_v3.csv") %>%
+  mutate(open_close = relevel(factor(open_close), ref = "O"),
+         SHELF      = relevel(factor(SHELF),      ref = "M"))
+
+# 2. Priors -------------------------------------------------------------------
+# Weakly informative, scaled to the observed response on the log scale
+calibrate_priors <- function(data, response, n_terms = 10) {
+  d        <- data %>% mutate(y_link = log(.data[[response]]))
+  group_sd <- function(group) sd(tapply(d$y_link, d[[group]], mean))
+  hn       <- sqrt(2 / pi)                              # mean of a half-Normal(0, 1)
+  sd_total <- sd(d$y_link)
+  sd_resid <- sqrt(max(sd_total^2 - group_sd("REEF_NAME")^2 - group_sd("cREPORT_YEAR")^2,
+                       (0.1 * sd_total)^2))
+
+  c(prior_string(sprintf("normal(%.2f, %.2f)", mean(d$y_link), 1.5 * sd_total), class = "Intercept"),
+    prior_string(sprintf("normal(0, %.2f)", sd_total / sqrt(n_terms)), class = "b"),
+    prior_string(sprintf("normal(0, %.2f)", group_sd("REEF_NAME") / hn), class = "sd", group = "REEF_NAME"),
+    prior_string(sprintf("normal(0, %.2f)", group_sd("cREPORT_YEAR") / hn), class = "sd", group = "cREPORT_YEAR"),
+    prior_string(sprintf("normal(0, %.2f)", sd_resid / hn), class = "sigma"))
+}
+
+priors_productivity <- calibrate_priors(model_data, "mean_prod_kg_day_ha")
+priors_productivity
+
+# 3. Model --------------------------------------------------------------------
+form_productivity <- bf(
+  mean_prod_kg_day_ha ~
+    gravity_log_scale * Species_number_scale +
+    gravity_log_scale * open_close +
+    SHELF + REEF_LAT_scale + hcc_cover_mean_scale + c.succ.beta.bray_scale +
+    (1 | REEF_NAME) + (1 | cREPORT_YEAR),
+  family = lognormal()
+)
+
+fit_productivity <- brm(
+  formula    = form_productivity,
+  data       = model_data,
+  prior      = priors_productivity,
+  iter       = 4000, warmup = 1000, chains = 4, cores = 4,
+  control    = list(adapt_delta = 0.95, max_treedepth = 12),
+  save_pars  = save_pars(all = TRUE),
+  seed       = 123,
+  file       = "outputs/models/productivity",
+  file_refit = "on_change"
+)
+
+# 4. Convergence and posterior predictive check -------------------------------
+summary(fit_productivity)
+cat("Maximum Rhat:", round(max(rhat(fit_productivity), na.rm = TRUE), 3), "\n")
+cat("Divergent transitions:", sum(subset(nuts_params(fit_productivity), Parameter == "divergent__")$Value), "\n")
+performance::check_collinearity(fit_productivity)
+
+p_check_productivity <- pp_check(fit_productivity, ndraws = 100) +
+  coord_cartesian(xlim = c(0, 1.5 * quantile(model_data$mean_prod_kg_day_ha, 0.99))) +
+  labs(x = "Productivity (kg/day/ha)") +
+  theme_classic(base_size = 12)
+ggsave("outputs/figures/check_productivity.png", p_check_productivity, width = 7, height = 5, dpi = 300)
+
+# 5. Influential observations (PSIS-LOO) --------------------------------------
+loo_productivity <- loo(fit_productivity, moment_match = TRUE)
+print(loo_productivity)
+
+flagged_productivity <- which(loo_productivity$diagnostics$pareto_k > 0.7)
+
+if (length(flagged_productivity) > 0) {
+  print(model_data[flagged_productivity, c("REEF_NAME", "cREPORT_YEAR", "mean_prod_kg_day_ha")])
+
+  fit_productivity_sens <- brm(
+    formula    = form_productivity,
+    data       = model_data[-flagged_productivity, ],
+    prior      = priors_productivity,
+    iter       = 4000, warmup = 1000, chains = 4, cores = 4,
+    control    = list(adapt_delta = 0.95, max_treedepth = 12),
+    seed       = 123,
+    file       = "outputs/models/productivity_sensitivity",
+    file_refit = "on_change"
+  )
+  print(fixef(fit_productivity))
+  print(fixef(fit_productivity_sens))
+}
+
+# 6. Effect sizes (log scale) -------------------------------------------------
+term_labels <- c(
+  gravity_log_scale                        = "Human gravity",
+  Species_number_scale                     = "Species richness",
+  open_closeC                              = "Marine reserves",
+  SHELFI                                   = "Inner reef",
+  SHELFO                                   = "Outer reef",
+  REEF_LAT_scale                           = "Latitude",
+  hcc_cover_mean_scale                     = "Coral cover",
+  c.succ.beta.bray_scale                   = "Coral turnover",
+  `gravity_log_scale:Species_number_scale` = "Human gravity \u00d7 Species richness",
+  `gravity_log_scale:open_closeC`          = "Human gravity \u00d7 Marine reserves"
+)
+
+effects_productivity <- fit_productivity %>%
+  gather_draws(`b_.*`, regex = TRUE) %>%
+  ungroup() %>%
+  filter(.variable != "b_Intercept") %>%
+  mutate(term = unname(term_labels[str_remove(.variable, "^b_")])) %>%
+  group_by(term) %>%
+  summarise(median     = median(.value),
+            lower_50   = quantile(.value, 0.25),
+            upper_50   = quantile(.value, 0.75),
+            lower_95   = quantile(.value, 0.025),
+            upper_95   = quantile(.value, 0.975),
+            p_positive = mean(.value > 0)) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3))) %>%
+  arrange(desc(abs(median)))
+
+print(effects_productivity, n = Inf)
+write_csv(effects_productivity, "outputs/tables/effect_sizes_productivity.csv")
+
+# 7. Composite figures --------------------------------------------------------
+fits <- list(turnover     = readRDS("outputs/models/turnover.rds"),
+             biomass      = readRDS("outputs/models/biomass.rds"),
+             productivity = fit_productivity)
+
+lab_turnover     <- "Fish turnover (Bray-Curtis)"
+lab_biomass      <- expression(Biomass ~ (kg ~ ha^-1))
+lab_productivity <- expression(Productivity ~ (kg ~ day^-1 ~ ha^-1))
+
+theme_composite <- theme_classic(base_size = 15) +
+  theme(axis.title   = element_text(size = 15),
+        axis.text    = element_text(size = 13),
+        plot.title   = element_text(size = 15),
+        plot.tag     = element_text(size = 15, face = "bold"),
+        legend.title = element_text(size = 13),
+        legend.text  = element_text(size = 12))
+
+# Figure 1. Effect sizes: turnover | biomass | productivity
+# Colour shows whether the 95% credible interval excludes zero
+plot_forest <- function(fit, title, scale) {
+  draws <- fit %>%
+    gather_draws(`b_.*`, regex = TRUE) %>%
+    ungroup() %>%
+    filter(.variable != "b_Intercept") %>%
+    mutate(term = str_replace(term_labels[str_remove(.variable, "^b_")], "\u00d7 ", "\u00d7\n")) %>%
+    group_by(term) %>%
+    mutate(effect = case_when(quantile(.value, 0.025) > 0 ~ "Positive",
+                              quantile(.value, 0.975) < 0 ~ "Negative",
+                              TRUE                        ~ "Uncertain")) %>%
+    ungroup()
+
+  ggplot(draws, aes(x = .value, y = reorder(term, .value, FUN = median), fill = effect)) +
+    stat_halfeye(.width = c(0.5, 0.95), point_interval = median_qi) +
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    scale_fill_manual(values = c(Negative = "tomato", Uncertain = "grey80", Positive = "#3E7CB1"),
+                      guide = "none") +
+    labs(title = title, x = paste0("Standardised effect size\n(posterior, ", scale, " scale)"), y = NULL) +
+    theme_composite
+}
+
+figure1 <- wrap_plots(
+  plot_forest(fits$turnover, expression(Species ~ turnover ~ (beta[diversity])), "logit") + labs(tag = "a)"),
+  plot_forest(fits$biomass, expression(log(biomass ~ kg ~ ha^-1)), "log") + labs(tag = "b)"),
+  plot_forest(fits$productivity, expression(log(productivity ~ kg ~ day^-1 ~ ha^-1)), "log") + labs(tag = "c)"),
+  nrow = 1
+)
+ggsave("outputs/figures/figure1_effect_sizes.png", figure1, width = 18, height = 7, dpi = 300)
+
+# Figure 2. Gravity x richness: predicted responses (top) and gravity slopes (bottom)
+# Marine reserves, mid-shelf, other covariates at their mean. Predictions are
+# limited to the observed combinations of gravity and richness (convex hull).
+hull <- model_data[chull(model_data$gravity_log_scale, model_data$Species_number_scale), ]
+
+grid_richness <- expand_grid(
+  gravity_log_scale      = seq(min(model_data$gravity_log_scale),
+                               max(model_data$gravity_log_scale), length.out = 100),
+  Species_number_scale   = c(-1, 0, 1),
+  open_close             = "C",
+  SHELF                  = "M",
+  REEF_LAT_scale         = 0,
+  hcc_cover_mean_scale   = 0,
+  c.succ.beta.bray_scale = 0
+) %>%
+  filter(sp::point.in.polygon(gravity_log_scale, Species_number_scale,
+                              hull$gravity_log_scale, hull$Species_number_scale) > 0) %>%
+  mutate(richness = factor(Species_number_scale, levels = c(-1, 0, 1),
+                           labels = c("Low richness (-1 SD)", "Mid richness (mean)",
+                                      "High richness (+1 SD)")))
+
+plot_response <- function(fit, ylab) {
+  pred <- fit %>%
+    add_epred_draws(newdata = grid_richness, re_formula = NA) %>%
+    group_by(gravity_log_scale, richness) %>%
+    median_qi(.epred, .width = c(0.5, 0.95))
+
+  ggplot(pred, aes(x = gravity_log_scale, y = .epred, colour = richness, fill = richness)) +
+    geom_ribbon(data = filter(pred, .width == 0.95), aes(ymin = .lower, ymax = .upper),
+                alpha = 0.15, colour = NA) +
+    geom_ribbon(data = filter(pred, .width == 0.5), aes(ymin = .lower, ymax = .upper),
+                alpha = 0.30, colour = NA) +
+    geom_line(data = filter(pred, .width == 0.5), linewidth = 1) +
+    scale_colour_viridis(discrete = TRUE, option = "E") +
+    scale_fill_viridis(discrete = TRUE, option = "E") +
+    labs(x = "Human gravity (log, scaled)", y = ylab,
+         colour = "Species richness", fill = "Species richness") +
+    theme_composite
+}
+
+plot_slopes <- function(fit, response) {
+  slopes <- fit %>%
+    spread_draws(b_gravity_log_scale, `b_gravity_log_scale:Species_number_scale`,
+                 `b_gravity_log_scale:open_closeC`) %>%
+    mutate(reserve = b_gravity_log_scale + `b_gravity_log_scale:open_closeC`,
+           `-1 SD Richness` = reserve - `b_gravity_log_scale:Species_number_scale`,
+           `+1 SD Richness` = reserve + `b_gravity_log_scale:Species_number_scale`) %>%
+    select(`-1 SD Richness`, `+1 SD Richness`) %>%
+    pivot_longer(everything(), names_to = "richness", values_to = "slope") %>%
+    mutate(richness = factor(richness, levels = c("-1 SD Richness", "+1 SD Richness")))
+
+  slopes %>% group_by(richness) %>% median_qi(slope, .width = c(0.5, 0.95)) %>% print()
+
+  ggplot(slopes, aes(x = slope, y = richness)) +
+    stat_halfeye(.width = c(0.5, 0.95), point_interval = median_qi) +
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    labs(x = paste0("Conditional slope of Gravity on ", response), y = NULL) +
+    theme_composite
+}
+
+figure2 <- wrap_plots(
+  plot_response(fits$turnover, lab_turnover) + labs(tag = "a)") + theme(legend.position = "none"),
+  plot_response(fits$biomass, lab_biomass) + labs(tag = "b)") + theme(legend.position = "none"),
+  plot_response(fits$productivity, lab_productivity) + labs(tag = "c)"),
+  plot_slopes(fits$turnover, "logit(Turnover)") + labs(tag = "d)"),
+  plot_slopes(fits$biomass, "log(Biomass)") + labs(tag = "e)"),
+  plot_slopes(fits$productivity, "log(Productivity)") + labs(tag = "f)"),
+  ncol = 3, heights = c(1, 0.5)
+)
+ggsave("outputs/figures/figure2_gravity_richness.png", figure2, width = 22, height = 9, dpi = 300)
+
+# =============================================================================
+# Model 4. Fish species richness: negative binomial GLMM (log link)
+# Input:  data/full_table_v3.csv
+# Output: outputs/models, outputs/figures, outputs/tables
+# =============================================================================
+
+library(tidyverse)
+library(brms)
+library(tidybayes)
+
+dir.create("outputs/models",  showWarnings = FALSE, recursive = TRUE)
+dir.create("outputs/figures", showWarnings = FALSE, recursive = TRUE)
+dir.create("outputs/tables",  showWarnings = FALSE, recursive = TRUE)
+
+# 1. Data ---------------------------------------------------------------------
+# Reference levels: open to fishing (O), mid-shelf (M)
+model_data <- read.csv("data/full_table_v3.csv") %>%
+  mutate(open_close = relevel(factor(open_close), ref = "O"),
+         SHELF      = relevel(factor(SHELF),      ref = "M"))
+
+# 2. Priors -------------------------------------------------------------------
+# Weakly informative, scaled to the observed response on the log scale
+calibrate_priors <- function(data, response, n_terms = 8) {
+  y        <- data[[response]]
+  d        <- data %>% mutate(y_link = log(y))
+  group_sd <- function(group) sd(tapply(d$y_link, d[[group]], mean))
+  hn       <- sqrt(2 / pi)                              # mean of a half-Normal(0, 1)
+  shape    <- if (var(y) > mean(y)) mean(y)^2 / (var(y) - mean(y)) else 1000   # moment estimate
+
+  c(prior_string(sprintf("normal(%.2f, %.2f)", mean(d$y_link), 1.5 * sd(d$y_link)), class = "Intercept"),
+    prior_string(sprintf("normal(0, %.2f)", sd(d$y_link) / sqrt(n_terms)), class = "b"),
+    prior_string(sprintf("normal(0, %.2f)", group_sd("REEF_NAME") / hn), class = "sd", group = "REEF_NAME"),
+    prior_string(sprintf("normal(0, %.2f)", group_sd("cREPORT_YEAR") / hn), class = "sd", group = "cREPORT_YEAR"),
+    prior_string(sprintf("gamma(2, %.4f)", 2 / shape), class = "shape"))
+}
+
+priors_richness <- calibrate_priors(model_data, "Species_number")
+priors_richness
+
+# 3. Model --------------------------------------------------------------------
+form_richness <- bf(
+  Species_number ~
+    gravity_log_scale * open_close +
+    SHELF + REEF_LAT_scale + hcc_cover_mean_scale + c.succ.beta.bray_scale +
+    (1 | REEF_NAME) + (1 | cREPORT_YEAR),
+  family = negbinomial()
+)
+
+fit_richness <- brm(
+  formula    = form_richness,
+  data       = model_data,
+  prior      = priors_richness,
+  iter       = 4000, warmup = 1000, chains = 4, cores = 4,
+  control    = list(adapt_delta = 0.95, max_treedepth = 12),
+  save_pars  = save_pars(all = TRUE),
+  seed       = 123,
+  file       = "outputs/models/richness",
+  file_refit = "on_change"
+)
+
+# 4. Convergence and posterior predictive check -------------------------------
+summary(fit_richness)
+cat("Maximum Rhat:", round(max(rhat(fit_richness), na.rm = TRUE), 3), "\n")
+cat("Divergent transitions:", sum(subset(nuts_params(fit_richness), Parameter == "divergent__")$Value), "\n")
+performance::check_collinearity(fit_richness)
+
+p_check_richness <- pp_check(fit_richness, ndraws = 100) +
+  labs(x = "Species richness (count)") +
+  theme_classic(base_size = 12)
+ggsave("outputs/figures/check_richness.png", p_check_richness, width = 7, height = 5, dpi = 300)
+
+# 5. Influential observations (PSIS-LOO) --------------------------------------
+loo_richness <- loo(fit_richness, moment_match = TRUE)
+print(loo_richness)
+
+flagged_richness <- which(loo_richness$diagnostics$pareto_k > 0.7)
+
+if (length(flagged_richness) > 0) {
+  print(model_data[flagged_richness, c("REEF_NAME", "cREPORT_YEAR", "Species_number")])
+
+  fit_richness_sens <- brm(
+    formula    = form_richness,
+    data       = model_data[-flagged_richness, ],
+    prior      = priors_richness,
+    iter       = 4000, warmup = 1000, chains = 4, cores = 4,
+    control    = list(adapt_delta = 0.95, max_treedepth = 12),
+    seed       = 123,
+    file       = "outputs/models/richness_sensitivity",
+    file_refit = "on_change"
+  )
+  print(fixef(fit_richness))
+  print(fixef(fit_richness_sens))
+}
+
+# 6. Effect sizes (log scale) -------------------------------------------------
+term_labels <- c(
+  gravity_log_scale               = "Human gravity",
+  open_closeC                     = "Marine reserves",
+  SHELFI                          = "Inner reef",
+  SHELFO                          = "Outer reef",
+  REEF_LAT_scale                  = "Latitude",
+  hcc_cover_mean_scale            = "Coral cover",
+  c.succ.beta.bray_scale          = "Coral turnover",
+  `gravity_log_scale:open_closeC` = "Human gravity \u00d7 Marine reserves"
+)
+
+draws_richness <- fit_richness %>%
+  gather_draws(`b_.*`, regex = TRUE) %>%
+  ungroup() %>%
+  filter(.variable != "b_Intercept") %>%
+  mutate(term = unname(term_labels[str_remove(.variable, "^b_")]))
+
+effects_richness <- draws_richness %>%
+  group_by(term) %>%
+  summarise(median     = median(.value),
+            lower_50   = quantile(.value, 0.25),
+            upper_50   = quantile(.value, 0.75),
+            lower_95   = quantile(.value, 0.025),
+            upper_95   = quantile(.value, 0.975),
+            p_positive = mean(.value > 0)) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3))) %>%
+  arrange(desc(abs(median)))
+
+print(effects_richness, n = Inf)
+write_csv(effects_richness, "outputs/tables/effect_sizes_richness.csv")
+
+p_forest_richness <- draws_richness %>%
+  mutate(term = str_replace(term, "\u00d7 ", "\u00d7\n")) %>%
+  ggplot(aes(x = .value, y = reorder(term, .value, FUN = median))) +
+  stat_halfeye(.width = c(0.5, 0.95), point_interval = median_qi, fill = "grey70") +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(title = "Species richness", x = "Standardised effect size (posterior, log scale)", y = NULL) +
+  theme_classic(base_size = 12)
+ggsave("outputs/figures/effect_sizes_richness.png", p_forest_richness, width = 7, height = 5, dpi = 300)
+
+# =============================================================================
+# Sensitivity analysis. Biomass and productivity of primary fishery target species
+# Same model structure as 02_biomass.R and 03_productivity.R; a hurdle-lognormal
+# family is used when a response contains zeros.
+# Input:  data/full_table_v3.csv (covariates)
+#         data/target_species_biomass_productivity.csv (responses)
+# Output: outputs/models, outputs/figures, outputs/tables
+# =============================================================================
+
+library(tidyverse)
+library(brms)
+library(tidybayes)
+library(patchwork)
+
+dir.create("outputs/models",  showWarnings = FALSE, recursive = TRUE)
+dir.create("outputs/figures", showWarnings = FALSE, recursive = TRUE)
+dir.create("outputs/tables",  showWarnings = FALSE, recursive = TRUE)
+
+# 1. Data ---------------------------------------------------------------------
+# Reference levels: open to fishing (O), mid-shelf (M)
+target <- read.csv("data/target_species_biomass_productivity.csv") %>%
+  select(REEF_NAME, cREPORT_YEAR, target_biomass_kg_ha, target_prod_kg_day_ha)
+
+model_data <- read.csv("data/full_table_v3.csv") %>%
+  left_join(target, by = c("REEF_NAME", "cREPORT_YEAR"), relationship = "one-to-one") %>%
+  mutate(open_close = relevel(factor(open_close), ref = "O"),
+         SHELF      = relevel(factor(SHELF),      ref = "M"))
+
+stopifnot(!anyNA(model_data$target_biomass_kg_ha), !anyNA(model_data$target_prod_kg_day_ha))
+
+choose_family <- function(y) if (any(y == 0)) hurdle_lognormal() else lognormal()
+
+family_biomass      <- choose_family(model_data$target_biomass_kg_ha)
+family_productivity <- choose_family(model_data$target_prod_kg_day_ha)
+
+# 2. Priors -------------------------------------------------------------------
+# Weakly informative, scaled to the positive observations on the log scale
+calibrate_priors <- function(data, response, family, n_terms = 10) {
+  d        <- data %>% filter(.data[[response]] > 0) %>% mutate(y_link = log(.data[[response]]))
+  group_sd <- function(group) sd(tapply(d$y_link, d[[group]], mean))
+  hn       <- sqrt(2 / pi)                              # mean of a half-Normal(0, 1)
+  sd_total <- sd(d$y_link)
+  sd_resid <- sqrt(max(sd_total^2 - group_sd("REEF_NAME")^2 - group_sd("cREPORT_YEAR")^2,
+                       (0.1 * sd_total)^2))
+
+  priors <- c(
+    prior_string(sprintf("normal(%.2f, %.2f)", mean(d$y_link), 1.5 * sd_total), class = "Intercept"),
+    prior_string(sprintf("normal(0, %.2f)", sd_total / sqrt(n_terms)), class = "b"),
+    prior_string(sprintf("normal(0, %.2f)", group_sd("REEF_NAME") / hn), class = "sd", group = "REEF_NAME"),
+    prior_string(sprintf("normal(0, %.2f)", group_sd("cREPORT_YEAR") / hn), class = "sd", group = "cREPORT_YEAR"),
+    prior_string(sprintf("normal(0, %.2f)", sd_resid / hn), class = "sigma")
+  )
+  if (family$family == "hurdle_lognormal") priors <- c(priors, prior_string("beta(1, 1)", class = "hu"))
+  priors
+}
+
+priors_biomass      <- calibrate_priors(model_data, "target_biomass_kg_ha",  family_biomass)
+priors_productivity <- calibrate_priors(model_data, "target_prod_kg_day_ha", family_productivity)
+priors_biomass
+priors_productivity
+
+# 3. Models -------------------------------------------------------------------
+form_biomass <- bf(
+  target_biomass_kg_ha ~
+    gravity_log_scale * Species_number_scale +
+    gravity_log_scale * open_close +
+    SHELF + REEF_LAT_scale + hcc_cover_mean_scale + c.succ.beta.bray_scale +
+    (1 | REEF_NAME) + (1 | cREPORT_YEAR),
+  family = family_biomass
+)
+
+form_productivity <- bf(
+  target_prod_kg_day_ha ~
+    gravity_log_scale * Species_number_scale +
+    gravity_log_scale * open_close +
+    SHELF + REEF_LAT_scale + hcc_cover_mean_scale + c.succ.beta.bray_scale +
+    (1 | REEF_NAME) + (1 | cREPORT_YEAR),
+  family = family_productivity
+)
+
+fit_model <- function(formula, data, priors, file) {
+  brm(formula    = formula,
+      data       = data,
+      prior      = priors,
+      iter       = 4000, warmup = 1000, chains = 4, cores = 4,
+      control    = list(adapt_delta = 0.98, max_treedepth = 12),
+      save_pars  = save_pars(all = TRUE),
+      seed       = 123,
+      file       = file,
+      file_refit = "on_change")
+}
+
+fit_biomass      <- fit_model(form_biomass, model_data, priors_biomass, "outputs/models/target_biomass")
+fit_productivity <- fit_model(form_productivity, model_data, priors_productivity, "outputs/models/target_productivity")
+
+# 4. Convergence and posterior predictive check -------------------------------
+check_model <- function(fit, response, xlab, file) {
+  print(summary(fit))
+  cat("Maximum Rhat:", round(max(rhat(fit), na.rm = TRUE), 3), "\n")
+  cat("Divergent transitions:", sum(subset(nuts_params(fit), Parameter == "divergent__")$Value), "\n")
+  print(performance::check_collinearity(fit))
+
+  p <- pp_check(fit, ndraws = 100) +
+    coord_cartesian(xlim = c(0, 1.5 * quantile(model_data[[response]], 0.99))) +
+    labs(x = xlab) +
+    theme_classic(base_size = 12)
+  ggsave(file, p, width = 7, height = 5, dpi = 300)
+}
+
+check_model(fit_biomass, "target_biomass_kg_ha", "Biomass (kg/ha)",
+            "outputs/figures/check_target_biomass.png")
+check_model(fit_productivity, "target_prod_kg_day_ha", "Productivity (kg/day/ha)",
+            "outputs/figures/check_target_productivity.png")
+
+# 5. Influential observations (PSIS-LOO) --------------------------------------
+check_influence <- function(fit, formula, priors, response, file) {
+  loo_fit <- loo(fit, moment_match = TRUE)
+  print(loo_fit)
+  flagged <- which(loo_fit$diagnostics$pareto_k > 0.7)
+
+  if (length(flagged) > 0) {
+    print(model_data[flagged, c("REEF_NAME", "cREPORT_YEAR", response)])
+    fit_sens <- fit_model(formula, model_data[-flagged, ], priors, file)
+    print(fixef(fit))
+    print(fixef(fit_sens))
+  }
+}
+
+check_influence(fit_biomass, form_biomass, priors_biomass, "target_biomass_kg_ha",
+                "outputs/models/target_biomass_sensitivity")
+check_influence(fit_productivity, form_productivity, priors_productivity, "target_prod_kg_day_ha",
+                "outputs/models/target_productivity_sensitivity")
+
+# 6. Effect sizes (log scale) -------------------------------------------------
+term_labels <- c(
+  gravity_log_scale                        = "Human gravity",
+  Species_number_scale                     = "Species richness",
+  open_closeC                              = "Marine reserves",
+  SHELFI                                   = "Inner reef",
+  SHELFO                                   = "Outer reef",
+  REEF_LAT_scale                           = "Latitude",
+  hcc_cover_mean_scale                     = "Coral cover",
+  c.succ.beta.bray_scale                   = "Coral turnover",
+  `gravity_log_scale:Species_number_scale` = "Human gravity \u00d7 Species richness",
+  `gravity_log_scale:open_closeC`          = "Human gravity \u00d7 Marine reserves"
+)
+
+get_effects <- function(fit) {
+  fit %>%
+    gather_draws(`b_.*`, regex = TRUE) %>%
+    ungroup() %>%
+    filter(.variable != "b_Intercept") %>%
+    mutate(term = unname(term_labels[str_remove(.variable, "^b_")]))
+}
+
+summarise_effects <- function(fit, file) {
+  effects <- get_effects(fit) %>%
+    group_by(term) %>%
+    summarise(median     = median(.value),
+              lower_50   = quantile(.value, 0.25),
+              upper_50   = quantile(.value, 0.75),
+              lower_95   = quantile(.value, 0.025),
+              upper_95   = quantile(.value, 0.975),
+              p_positive = mean(.value > 0)) %>%
+    mutate(across(where(is.numeric), ~ round(.x, 3))) %>%
+    arrange(desc(abs(median)))
+  print(effects, n = Inf)
+  write_csv(effects, file)
+}
+
+summarise_effects(fit_biomass,      "outputs/tables/effect_sizes_target_biomass.csv")
+summarise_effects(fit_productivity, "outputs/tables/effect_sizes_target_productivity.csv")
+
+# 7. Composite figure: effect sizes | gravity | marine reserves ---------------
+# Mid-shelf, all other covariates at their mean. The gravity panels refer to
+# reefs open to fishing.
+theme_composite <- theme_classic(base_size = 15) +
+  theme(axis.title = element_text(size = 15),
+        axis.text  = element_text(size = 13),
+        plot.title = element_text(size = 15),
+        plot.tag   = element_text(size = 15, face = "bold"))
+
+reference <- tibble(Species_number_scale = 0, SHELF = "M", REEF_LAT_scale = 0,
+                    hcc_cover_mean_scale = 0, c.succ.beta.bray_scale = 0)
+
+grid_gravity <- expand_grid(
+  gravity_log_scale = seq(min(model_data$gravity_log_scale),
+                          max(model_data$gravity_log_scale), length.out = 100),
+  open_close = "O", reference
+)
+grid_reserves <- expand_grid(gravity_log_scale = 0, open_close = c("O", "C"), reference)
+
+plot_forest <- function(fit, title) {
+  get_effects(fit) %>%
+    mutate(term = str_replace(term, "\u00d7 ", "\u00d7\n")) %>%
+    group_by(term) %>%
+    mutate(effect = case_when(quantile(.value, 0.025) > 0 ~ "Positive",
+                              quantile(.value, 0.975) < 0 ~ "Negative",
+                              TRUE                        ~ "Uncertain")) %>%
+    ungroup() %>%
+    ggplot(aes(x = .value, y = reorder(term, .value, FUN = median), fill = effect)) +
+    stat_halfeye(.width = c(0.5, 0.95), point_interval = median_qi) +
+    geom_vline(xintercept = 0, linetype = "dashed") +
+    scale_fill_manual(values = c(Negative = "tomato", Uncertain = "grey80", Positive = "#3E7CB1"),
+                      guide = "none") +
+    labs(title = title, x = "Standardised effect size (posterior)", y = NULL) +
+    theme_composite +
+    theme(axis.text.y = element_text(lineheight = 0.8))
+}
+
+plot_gravity <- function(fit, ylab) {
+  add_epred_draws(grid_gravity, fit, re_formula = NA) %>%
+    ggplot(aes(x = gravity_log_scale, y = .epred)) +
+    stat_lineribbon(.width = c(0.5, 0.95), point_interval = median_qi) +
+    scale_fill_manual(values = c("grey85", "grey65"), guide = "none") +
+    labs(x = "Human gravity (standardised log)", y = ylab) +
+    theme_composite
+}
+
+plot_reserves <- function(fit, xlab) {
+  add_epred_draws(grid_reserves, fit, re_formula = NA) %>%
+    mutate(management = factor(open_close, levels = c("O", "C"),
+                               labels = c("Open to fishing", "Marine reserves"))) %>%
+    ggplot(aes(x = .epred, y = management, fill = management)) +
+    stat_halfeye(.width = c(0.5, 0.95), point_interval = median_qi) +
+    scale_fill_manual(values = c("Open to fishing" = "grey70", "Marine reserves" = "#3E7CB1"),
+                      guide = "none") +
+    labs(x = xlab, y = NULL) +
+    theme_composite
+}
+
+lab_biomass      <- expression(Biomass ~ (kg ~ ha^-1))
+lab_productivity <- expression(Productivity ~ (kg ~ day^-1 ~ ha^-1))
+
+figure_target <- wrap_plots(
+  plot_forest(fit_biomass, expression(log(biomass ~ kg ~ ha^-1))) + labs(tag = "a)"),
+  plot_gravity(fit_biomass, lab_biomass) + labs(tag = "b)"),
+  plot_reserves(fit_biomass, lab_biomass) + labs(tag = "c)"),
+  plot_forest(fit_productivity, expression(log(productivity ~ kg ~ day^-1 ~ ha^-1))) + labs(tag = "d)"),
+  plot_gravity(fit_productivity, lab_productivity) + labs(tag = "e)"),
+  plot_reserves(fit_productivity, lab_productivity) + labs(tag = "f)"),
+  ncol = 3
+)
+ggsave("outputs/figures/figure_target_species.png", figure_target, width = 18, height = 11, dpi = 300)
+
